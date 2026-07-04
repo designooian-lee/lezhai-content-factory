@@ -1,0 +1,8 @@
+.env
+.env.*
+!.env.example
+node_modules/
+*.log
+uploads/
+chrome-profile*/
+qa-chrome-profile/

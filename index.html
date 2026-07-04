@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>乐宅内容工厂</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <aside class="sidebar">
+        <div class="brand">
+          <div>
+            <strong>乐宅内容工厂</strong>
+            <span>真实案例 · 内容生成 · 发布复盘</span>
+          </div>
+        </div>
+        <nav id="nav" class="nav"></nav>
+        <section class="sidebar-note">
+          <strong>品牌边界</strong>
+          <p>真实、克制、有判断。不写低价促销，不承诺绝对无问题。</p>
+        </section>
+        <div class="sidebar-actions">
+          <button class="ghost-button" data-action="run-audit">运行检查</button>
+        </div>
+      </aside>
+
+      <main class="workspace">
+        <header class="topbar">
+          <div>
+            <p class="eyebrow">LEZHAI.LIFE CONTENT OPS</p>
+            <h1 id="pageTitle">仪表盘</h1>
+          </div>
+          <div class="topbar-actions">
+            <button class="ghost-button" id="generationModeButton">当前：API 生成</button>
+            <button class="primary-button" id="quickGenerateButton">生成内容</button>
+          </div>
+        </header>
+
+        <section id="view" class="view"></section>
+      </main>
+    </div>
+
+    <input id="assetUploadInput" class="hidden" type="file" accept="image/*,video/*" multiple />
+    <input id="backupImportInput" class="hidden" type="file" accept=".json,application/json" />
+
+    <div class="modal-backdrop hidden" id="modalBackdrop">
+      <form class="modal" id="recordForm">
+        <div class="modal-header">
+          <div>
+            <p class="eyebrow" id="formMode">新增记录</p>
+            <h2 id="formTitle">案例录入</h2>
+          </div>
+          <button type="button" class="icon-button" id="closeModalButton" aria-label="关闭">×</button>
+        </div>
+        <div class="form-grid" id="formFields"></div>
+        <div class="modal-footer">
+          <button type="button" class="ghost-button" id="cancelButton">取消</button>
+          <button type="submit" class="primary-button">保存</button>
+        </div>
+      </form>
+    </div>
+
+    <script src="app.js"></script>
+  </body>
+</html>
