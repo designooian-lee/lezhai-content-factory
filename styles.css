@@ -683,9 +683,33 @@ textarea {
   gap: 6px;
 }
 
+.photo-toolbar {
+  display: grid;
+  grid-template-columns: repeat(3, 32px);
+  gap: 6px;
+}
+
+.photo-toolbar .icon-button {
+  width: 32px;
+  min-height: 30px;
+  padding: 0;
+  border-color: var(--line);
+  background: #fffdf9;
+  color: var(--charcoal);
+  line-height: 1;
+}
+
+.photo-toolbar .danger-icon {
+  color: var(--risk);
+}
+
 .photo-actions .text-button {
   min-height: 28px;
   padding: 0 8px;
+}
+
+.photo-actions .danger-text {
+  color: var(--risk);
 }
 
 .layout-list {

@@ -51,6 +51,14 @@ const systemPrompt = `你是乐宅.Life的新媒体内容策划助手。
 
 const server = http.createServer(async (req, res) => {
   try {
+    if (!isSafeLocalRequest(req)) {
+      sendJson(res, 403, {
+        error: "FORBIDDEN_ORIGIN",
+        message: "请求来源不允许",
+      });
+      return;
+    }
+
     if (req.method === "POST" && req.url === "/api/generate") {
       const payload = await readJson(req);
       const result = await generateWithBigModel(payload);
@@ -140,6 +148,13 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    if (req.method === "POST" && req.url === "/api/delete-case-photo") {
+      const payload = await readJson(req);
+      deleteCasePhotoFiles(payload);
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+
     if (req.method === "DELETE" && req.url.startsWith("/api/uploads/")) {
       const filename = decodeURIComponent(req.url.replace("/api/uploads/", ""));
       deleteUploadFile(filename);
@@ -186,6 +201,7 @@ function saveApiKey(payload) {
   const apiKey = String(payload.apiKey || "").trim();
   if (!allowedSecretEnvNames.has(secretEnv)) throw new Error("密钥环境变量不在允许列表内");
   if (!apiKey || apiKey.length < 8) throw new Error("API Key 格式过短，请检查后再保存");
+  if (/[\r\n]/.test(apiKey)) throw new Error("API Key 不能包含换行符");
   const existing = fs.existsSync(localEnvPath) ? fs.readFileSync(localEnvPath, "utf8").split(/\r?\n/) : [];
   let updated = false;
   const lines = existing.map((line) => {
@@ -379,6 +395,19 @@ function safeCasePhotoPath(caseId, filename) {
   return filePath;
 }
 
+function safeCaseRelativeFilePath(caseId, filename) {
+  const rawName = String(filename || "").replace(/\\/g, "/");
+  if (!rawName || rawName.includes("..") || rawName.startsWith("/") || rawName.split("/").some((part) => !part)) {
+    throw new Error("非法文件路径");
+  }
+  const dir = safeCaseDir(caseId);
+  const filePath = path.resolve(dir, rawName);
+  if (!filePath.startsWith(dir + path.sep)) {
+    throw new Error("非法文件路径");
+  }
+  return filePath;
+}
+
 function safeUploadPath(filename) {
   const rawName = String(filename || "");
   const safeName = path.basename(rawName);
@@ -402,6 +431,15 @@ function deleteCasePhotoDir(caseId) {
   if (fs.existsSync(dir)) fs.rmSync(dir, { recursive: true, force: true });
 }
 
+function deleteCasePhotoFiles(payload) {
+  const caseId = safeCaseId(payload.caseId);
+  const filenames = Array.isArray(payload.filenames) ? payload.filenames : [payload.filename];
+  filenames.filter(Boolean).forEach((filename) => {
+    const filePath = safeCaseRelativeFilePath(caseId, filename);
+    if (fs.existsSync(filePath) && fs.statSync(filePath).isFile()) fs.unlinkSync(filePath);
+  });
+}
+
 function readJson(req, limit = 1024 * 1024) {
   return new Promise((resolve, reject) => {
     let body = "";
@@ -421,6 +459,20 @@ function readJson(req, limit = 1024 * 1024) {
     });
     req.on("error", reject);
   });
+}
+
+function isSafeLocalRequest(req) {
+  if (["GET", "HEAD", "OPTIONS"].includes(req.method)) return true;
+  const origin = req.headers.origin;
+  if (!origin) return true;
+  try {
+    const parsed = new URL(origin);
+    const hostAllowed = parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost";
+    const portAllowed = (parsed.port || "80") === String(port);
+    return parsed.protocol === "http:" && hostAllowed && portAllowed;
+  } catch {
+    return false;
+  }
 }
 
 async function generateWithBigModel(payload) {
@@ -563,7 +615,7 @@ async function analyzeSingleCasePhoto(caseId, photo, settings, caseInfo) {
     { type: "text", text: buildSingleCasePhotoPrompt(photo, caseInfo) },
     { type: "image_url", image_url: { url: `data:${mimeType};base64,${fs.readFileSync(filePath).toString("base64")}` } },
   ];
-  const data = await callVisionModel(settings, content, 2000);
+  const data = await callVisionModel(settings, content, 3200);
   return { result: parseSingleCasePhotoAnalysis(data.content, photo), usage: data.usage };
 }
 
@@ -960,6 +1012,8 @@ function buildSingleCasePhotoPrompt(photo, caseInfo) {
     },
     rules: [
       "只描述照片可见内容，不编造价格、工期、配置和现场事实",
+      "所有数组最多3项，每项尽量12字以内，避免长句",
+      "只输出一个完整 JSON 对象，不要 Markdown，不要解释文字",
       "不确定的信息写入 evidence 或 privacyMasking 时注明需人工确认",
       "封面建议按小红书真实案例风格：第一眼看懂、标题短、标签明确、主体突出、可收藏",
       "只建议叠加文字、标签、箭头、框线和半透明底条，不建议调色、重绘、换背景或加不存在的装饰",
@@ -968,7 +1022,7 @@ function buildSingleCasePhotoPrompt(photo, caseInfo) {
 }
 
 function parseSingleCasePhotoAnalysis(content, photo) {
-  const parsed = JSON.parse(extractJsonObject(content));
+  const parsed = parseModelJson(content, "单图分析");
   return {
     photoId: parsed.photoId || photo.id || photo.filename,
     filename: photo.filename,
@@ -1058,7 +1112,7 @@ function buildCasePhotoAnalysisPrompt(payload) {
 }
 
 function parseCasePhotoAnalysis(content, photos, photoFindings = []) {
-  const parsed = JSON.parse(extractJsonObject(content));
+  const parsed = parseModelJson(content, "图片组汇总");
   const findings = mergePhotoPriority(Array.isArray(parsed.photoFindings) && parsed.photoFindings.length ? parsed.photoFindings : photoFindings, parsed.photoPriorityLabels);
   const recommendedOrder = normalizeRecommendedOrder(parsed.recommendedOrder, findings, photos);
   return {
@@ -1098,7 +1152,7 @@ function normalizeRecommendedOrder(order, findings, photos) {
 }
 
 function parseBeautyPlan(content) {
-  const parsed = JSON.parse(extractJsonObject(content));
+  const parsed = parseModelJson(content, "封面版式");
   return {
     summary: parsed.summary || "原图为底，只叠加标题、标签、标注和主体提示，不改变交付细节。",
     photoInstructions: Array.isArray(parsed.photoInstructions) ? parsed.photoInstructions.map(normalizeParsedPhotoLayout) : [],
@@ -1148,7 +1202,7 @@ function buildTemplateCollectPrompt(input) {
 }
 
 function parseTemplateCollect(content) {
-  const parsed = JSON.parse(extractJsonObject(content));
+  const parsed = parseModelJson(content, "爆款模板采集");
   return {
     source: parsed.source || "其他",
     title: parsed.title || "待补标题",
@@ -1195,8 +1249,7 @@ function buildImageAnalysisPrompt(payload) {
 }
 
 function parseImageAnalysis(content) {
-  const jsonText = extractJsonObject(content);
-  const parsed = JSON.parse(jsonText);
+  const parsed = parseModelJson(content, "图片分析");
   return {
     usage: parsed.usage || "待判断",
     publishRisk: parsed.publishRisk || "需人工确认",
@@ -1309,7 +1362,7 @@ function buildPublishRecognitionPrompt(url, meta) {
 }
 
 function parsePublishRecognition(content, url, meta) {
-  const parsed = JSON.parse(extractJsonObject(content));
+  const parsed = parseModelJson(content, "发布复盘识别");
   const fallback = recognitionFallback(url, meta);
   const visible = meta.visibleMetrics || {};
   const missingFields = asArray(parsed.missingFields);
@@ -1578,9 +1631,8 @@ function buildUserPrompt(payload) {
 
 function parseModelContent(content) {
   const trimmed = content.trim();
-  let jsonText = extractJsonObject(trimmed);
   try {
-    const parsed = JSON.parse(jsonText);
+    const parsed = parseModelJson(trimmed, "内容生成");
     if (!Array.isArray(parsed.drafts)) throw new Error("缺少 drafts 数组");
     return {
       drafts: parsed.drafts.map((draft, index) => ({
@@ -1619,6 +1671,107 @@ function extractJsonObject(content) {
     if (start >= 0 && end > start) jsonText = jsonText.slice(start, end + 1);
   }
   return jsonText;
+}
+
+function parseModelJson(content, context = "模型输出") {
+  const jsonText = extractJsonObject(content);
+  try {
+    return JSON.parse(jsonText);
+  } catch (firstError) {
+    const repaired = repairJsonObjectText(jsonText);
+    try {
+      return JSON.parse(repaired);
+    } catch {
+      throw new Error(`${context}不是完整 JSON：${firstError.message}`);
+    }
+  }
+}
+
+function repairJsonObjectText(value) {
+  let text = String(value || "").trim();
+  const start = text.indexOf("{");
+  if (start > 0) text = text.slice(start);
+  text = text.replace(/,\s*([}\]])/g, "$1");
+  text = escapeControlCharactersInJsonStrings(text);
+  text = closeOpenJsonString(text);
+  text = closeJsonBrackets(text);
+  return text;
+}
+
+function escapeControlCharactersInJsonStrings(text) {
+  let output = "";
+  let inString = false;
+  let escaped = false;
+  for (const char of String(text || "")) {
+    if (escaped) {
+      output += char;
+      escaped = false;
+      continue;
+    }
+    if (char === "\\") {
+      output += char;
+      escaped = true;
+      continue;
+    }
+    if (char === '"') {
+      inString = !inString;
+      output += char;
+      continue;
+    }
+    if (inString && char === "\n") {
+      output += "\\n";
+      continue;
+    }
+    if (inString && char === "\r") continue;
+    if (inString && char === "\t") {
+      output += "\\t";
+      continue;
+    }
+    output += char;
+  }
+  return output;
+}
+
+function closeOpenJsonString(text) {
+  let inString = false;
+  let escaped = false;
+  for (const char of text) {
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (char === "\\") {
+      escaped = true;
+      continue;
+    }
+    if (char === '"') inString = !inString;
+  }
+  return inString ? `${text}"` : text;
+}
+
+function closeJsonBrackets(text) {
+  const stack = [];
+  let inString = false;
+  let escaped = false;
+  for (const char of text) {
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (char === "\\") {
+      escaped = true;
+      continue;
+    }
+    if (char === '"') {
+      inString = !inString;
+      continue;
+    }
+    if (inString) continue;
+    if (char === "{") stack.push("}");
+    else if (char === "[") stack.push("]");
+    else if ((char === "}" || char === "]") && stack[stack.length - 1] === char) stack.pop();
+  }
+  return text + stack.reverse().join("");
 }
 
 function serveStatic(req, res) {

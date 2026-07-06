@@ -1019,6 +1019,11 @@ function renderCasePhotoFigure(caseItem, photo, index, hasBeautyPlan) {
         ${photo.beautifiedFileUrl ? `<small>已保存封面图，原图仍保留</small>` : ""}
         ${layout ? `<small>封面：${escapeHtml(layout.mainTitle || layout.title || "待定标题")} ${asTagText(layout.tags)}</small>` : ""}
       </figcaption>
+      <div class="photo-toolbar" aria-label="图片排序和删除">
+        <button class="icon-button" title="左移" type="button" data-action="move-case-photo" data-id="${caseItem.id}" data-photo-id="${escapeHtml(photoId)}" data-direction="up" ${index === 0 ? "disabled" : ""}>←</button>
+        <button class="icon-button" title="右移" type="button" data-action="move-case-photo" data-id="${caseItem.id}" data-photo-id="${escapeHtml(photoId)}" data-direction="down" ${index === (caseItem.photoSet || []).length - 1 ? "disabled" : ""}>→</button>
+        <button class="icon-button danger-icon" title="删除图片" type="button" data-action="delete-case-photo" data-id="${caseItem.id}" data-photo-id="${escapeHtml(photoId)}">X</button>
+      </div>
       <div class="photo-actions">
         ${photo.beautifiedFileUrl ? `<a class="text-button" href="${escapeHtml(photo.fileUrl)}" target="_blank" rel="noreferrer">原图</a><a class="text-button" href="${escapeHtml(photo.beautifiedFileUrl)}" target="_blank" rel="noreferrer">封面图</a>` : ""}
         <button class="text-button" type="button" data-action="generate-beautified-photo" data-id="${caseItem.id}" data-photo-id="${escapeHtml(photoId)}" ${canBeautify ? "" : "disabled"}>${isBeautifying ? "合成中..." : "合成封面图"}</button>
@@ -1984,6 +1989,8 @@ function handleClick(event) {
   if (action === "upload-case-photos") openCasePhotoDialog(id);
   if (action === "analyze-case-photos") analyzeCasePhotos(id);
   if (action === "beautify-case-photos") beautifyCasePhotos(id);
+  if (action === "move-case-photo") moveCasePhoto(id, target.dataset.photoId, target.dataset.direction);
+  if (action === "delete-case-photo") deleteCasePhoto(id, target.dataset.photoId);
   if (action === "generate-beautified-photo") generateBeautifiedPhoto(id, target.dataset.photoId);
   if (action === "upload-template-screenshot") openTemplateScreenshotDialog(id);
   if (action === "collect-template") collectTemplate(id);
@@ -2153,6 +2160,80 @@ async function handleCasePhotoUpload(files, caseId) {
     toast(`上传失败：${error.message}`);
   } finally {
     uploadMode = null;
+  }
+}
+
+function moveCasePhoto(caseId, photoId, direction) {
+  const item = state.cases.find((row) => row.id === caseId);
+  if (!item?.photoSet?.length || !photoId) return;
+  const photos = [...item.photoSet];
+  const index = photos.findIndex((photo) => (photo.id || photo.filename) === photoId || photo.filename === photoId);
+  if (index < 0) return;
+  const targetIndex = direction === "up" ? index - 1 : index + 1;
+  if (targetIndex < 0 || targetIndex >= photos.length) return;
+  [photos[index], photos[targetIndex]] = [photos[targetIndex], photos[index]];
+  item.photoSet = photos.map((photo, orderIndex) => touchRecord({ ...photo, sortOrder: orderIndex + 1 }));
+  syncCasePhotoOrder(item);
+  touchRecord(item);
+  refreshCaseStatus(item);
+  saveState();
+  render();
+  toast("图片顺序已调整");
+}
+
+async function deleteCasePhoto(caseId, photoId) {
+  const item = state.cases.find((row) => row.id === caseId);
+  if (!item?.photoSet?.length || !photoId) return;
+  const photo = item.photoSet.find((entry) => (entry.id || entry.filename) === photoId || entry.filename === photoId);
+  if (!photo) return;
+  if (!confirm(`删除这张图片？${photo.beautifiedFileUrl ? " 已合成的封面图也会一起删除。" : ""}`)) return;
+  const filenames = [photo.filename, filenameFromCaseFileUrl(photo.beautifiedFileUrl)].filter(Boolean);
+  try {
+    await fetch("/api/delete-case-photo", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ caseId: item.id, filenames }),
+    });
+  } catch {
+    toast("图片文件删除失败，将先移除页面记录");
+  }
+  item.photoSet = item.photoSet.filter((entry) => (entry.id || entry.filename) !== photoId && entry.filename !== photoId);
+  removePhotoFromCaseAnalysis(item, photo);
+  syncCasePhotoOrder(item);
+  item.photoAnalysis = item.photoSet.length ? item.photoAnalysis : null;
+  item.photoAnalysisStatus = item.photoSet.length ? "已删除图片，建议重新汇总" : "未上传";
+  touchRecord(item);
+  refreshCaseStatus(item);
+  saveState();
+  render();
+  toast("图片已删除");
+}
+
+function filenameFromCaseFileUrl(fileUrl) {
+  const match = String(fileUrl || "").match(/\/uploads\/cases\/[^/]+\/(.+)$/);
+  return match ? decodeURIComponent(match[1]) : "";
+}
+
+function syncCasePhotoOrder(item) {
+  const ids = (item.photoSet || []).map((photo) => photo.id || photo.filename).filter(Boolean);
+  if (item.photoAnalysis) {
+    item.photoAnalysis.recommendedOrder = ids;
+    item.photoAnalysis.photoCount = item.photoSet.length;
+  }
+}
+
+function removePhotoFromCaseAnalysis(item, photo) {
+  const ids = new Set([photo.id, photo.filename].filter(Boolean));
+  if (item.photoAnalysis) {
+    item.photoAnalysis.photoFindings = (item.photoAnalysis.photoFindings || []).filter((finding) => !ids.has(finding.photoId) && !ids.has(finding.filename));
+    item.photoAnalysis.recommendedOrder = (item.photoAnalysis.recommendedOrder || []).filter((id) => !ids.has(id));
+    if (item.photoAnalysis.photoPriorityLabels) {
+      ids.forEach((id) => delete item.photoAnalysis.photoPriorityLabels[id]);
+    }
+  }
+  const plan = item.beautyPlan || item.photoAnalysis?.beautyPlan;
+  if (plan?.photoInstructions) {
+    plan.photoInstructions = plan.photoInstructions.filter((entry) => !ids.has(entry.photoId));
   }
 }
 
