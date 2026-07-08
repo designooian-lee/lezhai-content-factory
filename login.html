@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>登录 | 乐宅内容工厂</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body class="login-body">
+    <main class="login-shell">
+      <form class="login-panel" id="loginForm">
+        <p class="eyebrow">LEZHAI.LIFE CONTENT OPS</p>
+        <h1>乐宅内容工厂</h1>
+        <label>
+          <span>账号</span>
+          <input name="username" autocomplete="username" required />
+        </label>
+        <label>
+          <span>密码</span>
+          <input name="password" type="password" autocomplete="current-password" required />
+        </label>
+        <p class="login-error" id="loginError" role="alert"></p>
+        <button class="primary-button" type="submit">登录</button>
+        <button class="ghost-button hidden" id="localTestLoginButton" type="button">本地测试一键登录</button>
+      </form>
+    </main>
+    <script>
+      const loginError = document.querySelector("#loginError");
+      const localTestLoginButton = document.querySelector("#localTestLoginButton");
+
+      fetch("/api/local-test-login")
+        .then((response) => response.json())
+        .then((result) => {
+          if (result.enabled) localTestLoginButton.classList.remove("hidden");
+        })
+        .catch(() => {});
+
+      localTestLoginButton.addEventListener("click", async () => {
+        loginError.textContent = "";
+        localTestLoginButton.disabled = true;
+        try {
+          const response = await fetch("/api/local-test-login", { method: "POST" });
+          const result = await response.json();
+          if (!response.ok) throw new Error(result.message || "一键登录失败");
+          location.href = "/";
+        } catch (error) {
+          loginError.textContent = error.message;
+        } finally {
+          localTestLoginButton.disabled = false;
+        }
+      });
+
+      document.querySelector("#loginForm").addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const button = event.target.querySelector("button");
+        loginError.textContent = "";
+        button.disabled = true;
+        try {
+          const response = await fetch("/api/login", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(Object.fromEntries(new FormData(event.target).entries())),
+          });
+          const result = await response.json();
+          if (!response.ok) throw new Error(result.message || "登录失败");
+          location.href = "/";
+        } catch (loginError) {
+          document.querySelector("#loginError").textContent = loginError.message;
+        } finally {
+          button.disabled = false;
+        }
+      });
+    </script>
+  </body>
+</html>

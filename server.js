@@ -1,15 +1,34 @@
 const http = require("node:http");
 const fs = require("node:fs");
 const path = require("node:path");
+const crypto = require("node:crypto");
 
 const root = __dirname;
+const isProduction = process.env.NODE_ENV === "production";
 const port = Number(process.env.PORT || 4326);
+const host = process.env.HOST || "127.0.0.1";
 const uploadDir = path.join(root, "uploads");
 const caseUploadDir = path.join(uploadDir, "cases");
 const localEnvPath = path.join(root, ".env.local");
 const allowedSecretEnvNames = new Set(["BIGMODEL_API_KEY", "OPENAI_API_KEY", "DEEPSEEK_API_KEY", "DASHSCOPE_API_KEY", "ARK_API_KEY", "MOONSHOT_API_KEY"]);
+const sessionCookieName = "lez_session";
+const sessionSeconds = 7 * 24 * 60 * 60;
 
 loadEnv(localEnvPath);
+
+const adminUsername = process.env.ADMIN_USERNAME || "";
+const adminPasswordHash = process.env.ADMIN_PASSWORD_HASH || "";
+const authEnabled = Boolean(adminUsername && adminPasswordHash);
+const publicOrigins = new Set(
+  [process.env.PUBLIC_ORIGIN, `http://127.0.0.1:${port}`, `http://localhost:${port}`]
+    .filter(Boolean)
+    .map((origin) => origin.replace(/\/+$/, ""))
+);
+const localTestLoginEnabled = process.env.ENABLE_LOCAL_TEST_LOGIN === "true" && publicOrigins.has(`http://127.0.0.1:${port}`);
+let pgPool = null;
+let redisClient = null;
+const memorySessions = new Map();
+
 fs.mkdirSync(uploadDir, { recursive: true });
 fs.mkdirSync(caseUploadDir, { recursive: true });
 
@@ -51,11 +70,74 @@ const systemPrompt = `你是乐宅.Life的新媒体内容策划助手。
 
 const server = http.createServer(async (req, res) => {
   try {
+    const requestUrl = new URL(req.url, `http://${req.headers.host || `127.0.0.1:${port}`}`);
     if (!isSafeLocalRequest(req)) {
       sendJson(res, 403, {
         error: "FORBIDDEN_ORIGIN",
         message: "请求来源不允许",
       });
+      return;
+    }
+
+    if (req.method === "POST" && req.url === "/api/login") {
+      const payload = await readJson(req, 32 * 1024);
+      const result = await handleLogin(payload, res);
+      sendJson(res, 200, result);
+      return;
+    }
+
+    if (req.method === "GET" && req.url === "/api/local-test-login") {
+      sendJson(res, 200, { enabled: localTestLoginEnabled });
+      return;
+    }
+
+    if (req.method === "POST" && req.url === "/api/local-test-login") {
+      const result = await handleLocalTestLogin(res);
+      sendJson(res, 200, result);
+      return;
+    }
+
+    if (req.method === "POST" && req.url === "/api/logout") {
+      await handleLogout(req, res);
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+
+    if (req.method === "GET" && req.url === "/api/me") {
+      const session = await getSession(req);
+      sendJson(res, 200, { authenticated: !authEnabled || Boolean(session), username: session?.username || "" });
+      return;
+    }
+
+    const session = await getSession(req);
+    if (authEnabled && !session) {
+      if (requestUrl.pathname.startsWith("/api/")) {
+        sendJson(res, 401, { error: "UNAUTHORIZED", message: "请先登录" });
+      } else if (["/login", "/login.html", "/styles.css"].includes(requestUrl.pathname)) {
+        serveStatic(req, res);
+      } else {
+        res.writeHead(302, { Location: "/login" });
+        res.end();
+      }
+      return;
+    }
+
+    if (authEnabled && session && ["/login", "/login.html"].includes(requestUrl.pathname)) {
+      res.writeHead(302, { Location: "/" });
+      res.end();
+      return;
+    }
+
+    if (req.method === "GET" && req.url === "/api/state") {
+      const state = await getPersistedState();
+      sendJson(res, 200, { enabled: Boolean(pgPool), state });
+      return;
+    }
+
+    if (req.method === "PUT" && req.url === "/api/state") {
+      const payload = await readJson(req, 8 * 1024 * 1024);
+      await savePersistedState(payload.state);
+      sendJson(res, 200, { ok: true });
       return;
     }
 
@@ -87,7 +169,6 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === "POST" && req.url.startsWith("/api/upload-case-photos")) {
-      const requestUrl = new URL(req.url, "http://127.0.0.1");
       const result = await handleCasePhotoUpload(req, requestUrl.searchParams.get("caseId"));
       sendJson(res, 200, result);
       return;
@@ -171,16 +252,23 @@ const server = http.createServer(async (req, res) => {
 
     serveStatic(req, res);
   } catch (error) {
-    sendJson(res, 500, {
-      error: "MODEL_PROXY_ERROR",
+    sendJson(res, error.statusCode || 500, {
+      error: error.code || "MODEL_PROXY_ERROR",
       message: error.message || "模型代理调用失败",
     });
   }
 });
 
-server.listen(port, "127.0.0.1", () => {
-  console.log(`Lezhai content factory running at http://127.0.0.1:${port}/`);
-});
+initProductionServices()
+  .then(() => {
+    server.listen(port, host, () => {
+      console.log(`Lezhai content factory running at http://${host}:${port}/`);
+    });
+  })
+  .catch((error) => {
+    console.error(error);
+    process.exit(1);
+  });
 
 function loadEnv(filePath) {
   if (!fs.existsSync(filePath)) return;
@@ -197,6 +285,7 @@ function loadEnv(filePath) {
 }
 
 function saveApiKey(payload) {
+  if (isProduction) throw new Error("Production API keys must be configured with environment variables");
   const secretEnv = String(payload.secretEnv || "").trim();
   const apiKey = String(payload.apiKey || "").trim();
   if (!allowedSecretEnvNames.has(secretEnv)) throw new Error("密钥环境变量不在允许列表内");
@@ -225,6 +314,152 @@ function getApiKey(settings = {}) {
   const apiKey = process.env[secretEnv];
   if (!apiKey) throw new Error(`缺少 ${secretEnv}，请在模型设置中填写 API Key`);
   return { apiKey, secretEnv };
+}
+
+async function initProductionServices() {
+  if (isProduction) {
+    if (!process.env.DATABASE_URL) throw new Error("Missing DATABASE_URL in production");
+    if (!authEnabled) throw new Error("Missing ADMIN_USERNAME or ADMIN_PASSWORD_HASH in production");
+    if (!process.env.REDIS_URL) throw new Error("Missing REDIS_URL in production");
+  }
+  if (process.env.DATABASE_URL) await initDatabase();
+  if (process.env.REDIS_URL) await initRedis();
+}
+
+async function initDatabase() {
+  const { Pool } = require("pg");
+  pgPool = new Pool({ connectionString: process.env.DATABASE_URL });
+  await pgPool.query(`
+    create table if not exists app_state (
+      id text primary key,
+      data jsonb not null,
+      updated_at timestamptz not null default now()
+    )
+  `);
+}
+
+async function initRedis() {
+  const { createClient } = require("redis");
+  redisClient = createClient({ url: process.env.REDIS_URL });
+  redisClient.on("error", (error) => {
+    console.error("Redis error:", error.message);
+  });
+  await redisClient.connect();
+}
+
+async function getPersistedState() {
+  if (!pgPool) return null;
+  const result = await pgPool.query("select data from app_state where id = $1", ["main"]);
+  return result.rows[0]?.data || null;
+}
+
+async function savePersistedState(state) {
+  if (!pgPool) throw new Error("DATABASE_URL is not configured");
+  if (!state || typeof state !== "object" || Array.isArray(state)) throw new Error("State must be an object");
+  await pgPool.query(
+    `
+      insert into app_state (id, data, updated_at)
+      values ($1, $2, now())
+      on conflict (id)
+      do update set data = excluded.data, updated_at = now()
+    `,
+    ["main", state]
+  );
+}
+
+async function handleLogin(payload, res) {
+  if (!authEnabled) return { ok: true, username: "" };
+  const username = String(payload.username || "").trim();
+  const password = String(payload.password || "");
+  if (username !== adminUsername || !verifyPassword(password, adminPasswordHash)) {
+    const error = new Error("账号或密码不正确");
+    error.statusCode = 401;
+    error.code = "UNAUTHORIZED";
+    throw error;
+  }
+  return createSession(username, res);
+}
+
+async function handleLocalTestLogin(res) {
+  if (!localTestLoginEnabled) {
+    const error = new Error("Local test login is disabled");
+    error.statusCode = 403;
+    error.code = "FORBIDDEN";
+    throw error;
+  }
+  return createSession(adminUsername || "local-test", res);
+}
+
+async function createSession(username, res) {
+  const id = crypto.randomBytes(32).toString("hex");
+  const session = JSON.stringify({ username, createdAt: new Date().toISOString() });
+  if (redisClient) {
+    await redisClient.set(sessionKey(id), session, { EX: sessionSeconds });
+  } else {
+    memorySessions.set(id, { username, expiresAt: Date.now() + sessionSeconds * 1000 });
+  }
+  res.setHeader("Set-Cookie", makeSessionCookie(id));
+  return { ok: true, username };
+}
+
+async function handleLogout(req, res) {
+  const id = readCookie(req, sessionCookieName);
+  if (id) {
+    if (redisClient) await redisClient.del(sessionKey(id));
+    else memorySessions.delete(id);
+  }
+  res.setHeader("Set-Cookie", `${sessionCookieName}=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0${isProduction ? "; Secure" : ""}`);
+}
+
+async function getSession(req) {
+  if (!authEnabled) return { username: "" };
+  const id = readCookie(req, sessionCookieName);
+  if (!id) return null;
+  if (redisClient) {
+    const raw = await redisClient.get(sessionKey(id));
+    if (!raw) return null;
+    try {
+      return JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+  const session = memorySessions.get(id);
+  if (!session || session.expiresAt < Date.now()) {
+    memorySessions.delete(id);
+    return null;
+  }
+  return { username: session.username };
+}
+
+function sessionKey(id) {
+  return `session:${id}`;
+}
+
+function makeSessionCookie(id) {
+  return `${sessionCookieName}=${id}; HttpOnly; Path=/; SameSite=Lax; Max-Age=${sessionSeconds}${isProduction ? "; Secure" : ""}`;
+}
+
+function readCookie(req, name) {
+  const header = req.headers.cookie || "";
+  for (const item of header.split(";")) {
+    const index = item.indexOf("=");
+    if (index < 0) continue;
+    const key = item.slice(0, index).trim();
+    if (key === name) return decodeURIComponent(item.slice(index + 1).trim());
+  }
+  return "";
+}
+
+function verifyPassword(password, hash) {
+  const parts = String(hash || "").split("$");
+  if (parts.length !== 4 || parts[0] !== "pbkdf2") return false;
+  const iterations = Number(parts[1]);
+  const salt = parts[2];
+  const expected = Buffer.from(parts[3], "hex");
+  if (!Number.isFinite(iterations) || iterations < 100000 || !salt || !expected.length) return false;
+  const actual = crypto.pbkdf2Sync(password, salt, iterations, expected.length, "sha256");
+  return expected.length === actual.length && crypto.timingSafeEqual(expected, actual);
 }
 
 function readBuffer(req, limit = maxUploadBytes + 1024 * 1024) {
@@ -467,9 +702,8 @@ function isSafeLocalRequest(req) {
   if (!origin) return true;
   try {
     const parsed = new URL(origin);
-    const hostAllowed = parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost";
-    const portAllowed = (parsed.port || "80") === String(port);
-    return parsed.protocol === "http:" && hostAllowed && portAllowed;
+    const normalizedOrigin = `${parsed.protocol}//${parsed.host}`.replace(/\/+$/, "");
+    return publicOrigins.has(normalizedOrigin);
   } catch {
     return false;
   }
@@ -1776,8 +2010,8 @@ function closeJsonBrackets(text) {
 
 function serveStatic(req, res) {
   const requestPath = decodeURIComponent(new URL(req.url, "http://127.0.0.1").pathname);
-  const relative = requestPath === "/" ? "index.html" : requestPath.slice(1);
-  const rootFiles = new Set(["index.html", "app.js", "styles.css"]);
+  const relative = requestPath === "/" ? "index.html" : requestPath === "/login" ? "login.html" : requestPath.slice(1);
+  const rootFiles = new Set(["index.html", "app.js", "login.html", "styles.css"]);
   let filePath;
 
   if (relative.startsWith("uploads/")) {

@@ -31,6 +31,14 @@ body {
     sans-serif;
 }
 
+body.login-body {
+  display: grid;
+  min-width: 0;
+  min-height: 100vh;
+  place-items: center;
+  padding: 24px;
+}
+
 button,
 input,
 select,
@@ -40,6 +48,48 @@ textarea {
 
 button {
   cursor: pointer;
+}
+
+.login-shell {
+  width: min(420px, 100%);
+}
+
+.login-panel {
+  display: grid;
+  gap: 18px;
+  padding: 28px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  box-shadow: var(--shadow);
+}
+
+.login-panel h1 {
+  margin: 0;
+  font-size: 26px;
+}
+
+.login-panel label {
+  display: grid;
+  gap: 8px;
+  color: var(--gray);
+  font-size: 14px;
+}
+
+.login-panel input {
+  width: 100%;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 11px 12px;
+  background: #fff;
+  color: var(--ink);
+}
+
+.login-error {
+  min-height: 20px;
+  margin: 0;
+  color: var(--risk);
+  font-size: 14px;
 }
 
 .app-shell {
@@ -685,22 +735,27 @@ textarea {
 
 .photo-toolbar {
   display: grid;
-  grid-template-columns: repeat(3, 32px);
-  gap: 6px;
+  grid-template-columns: repeat(3, 28px);
+  gap: 5px;
 }
 
 .photo-toolbar .icon-button {
-  width: 32px;
-  min-height: 30px;
+  width: 28px;
+  min-height: 26px;
   padding: 0;
   border-color: var(--line);
+  border-radius: 5px;
   background: #fffdf9;
   color: var(--charcoal);
+  font-size: 17px;
+  font-weight: 600;
   line-height: 1;
 }
 
 .photo-toolbar .danger-icon {
   color: var(--risk);
+  font-size: 20px;
+  font-weight: 500;
 }
 
 .photo-actions .text-button {

@@ -1,4 +1,7 @@
 const STORAGE_KEY = "lezhai-content-factory-v1";
+const hadLocalStateOnBoot = Boolean(localStorage.getItem(STORAGE_KEY));
+let remoteStateReady = false;
+let remoteStateSaveTimer = 0;
 
 const navItems = [
   ["dashboard", "仪表盘"],
@@ -480,6 +483,11 @@ const formFields = document.querySelector("#formFields");
 const generationModeButton = document.querySelector("#generationModeButton");
 const assetUploadInput = document.querySelector("#assetUploadInput");
 const backupImportInput = document.querySelector("#backupImportInput");
+const logoutButton = document.createElement("button");
+logoutButton.className = "ghost-button";
+logoutButton.type = "button";
+logoutButton.textContent = "退出";
+document.querySelector(".topbar-actions")?.append(logoutButton);
 
 function loadState() {
   try {
@@ -492,6 +500,62 @@ function loadState() {
 
 function saveState() {
   localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+  if (remoteStateReady) scheduleRemoteStateSave();
+}
+
+function scheduleRemoteStateSave() {
+  clearTimeout(remoteStateSaveTimer);
+  remoteStateSaveTimer = setTimeout(() => {
+    pushRemoteState().catch((error) => {
+      console.warn("State sync failed:", error.message);
+    });
+  }, 600);
+}
+
+async function pushRemoteState() {
+  const response = await fetch("/api/state", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ state }),
+  });
+  if (response.status === 401) {
+    location.href = "/login";
+    return;
+  }
+  if (!response.ok) {
+    const result = await response.json().catch(() => ({}));
+    throw new Error(result.message || "State sync failed");
+  }
+}
+
+async function initRemoteState() {
+  try {
+    const response = await fetch("/api/state");
+    if (response.status === 401) {
+      location.href = "/login";
+      return;
+    }
+    if (!response.ok) return;
+    const result = await response.json();
+    if (!result.enabled) return;
+    if (result.state && typeof result.state === "object") {
+      remoteStateReady = false;
+      state = result.state;
+      state.settings = normalizeModelSettings({
+        ...seedState.settings,
+        ...(state.settings || {}),
+      });
+      state.tokenUsage = normalizeTokenUsage(state.tokenUsage);
+      normalizeContentFactoryState();
+      remoteStateReady = true;
+      render();
+      return;
+    }
+    remoteStateReady = true;
+    if (hadLocalStateOnBoot) await pushRemoteState();
+  } catch (error) {
+    console.warn("State sync unavailable:", error.message);
+  }
 }
 
 function normalizeContentFactoryState() {
@@ -1022,7 +1086,7 @@ function renderCasePhotoFigure(caseItem, photo, index, hasBeautyPlan) {
       <div class="photo-toolbar" aria-label="图片排序和删除">
         <button class="icon-button" title="左移" type="button" data-action="move-case-photo" data-id="${caseItem.id}" data-photo-id="${escapeHtml(photoId)}" data-direction="up" ${index === 0 ? "disabled" : ""}>←</button>
         <button class="icon-button" title="右移" type="button" data-action="move-case-photo" data-id="${caseItem.id}" data-photo-id="${escapeHtml(photoId)}" data-direction="down" ${index === (caseItem.photoSet || []).length - 1 ? "disabled" : ""}>→</button>
-        <button class="icon-button danger-icon" title="删除图片" type="button" data-action="delete-case-photo" data-id="${caseItem.id}" data-photo-id="${escapeHtml(photoId)}">X</button>
+        <button class="icon-button danger-icon" title="删除图片" type="button" data-action="delete-case-photo" data-id="${caseItem.id}" data-photo-id="${escapeHtml(photoId)}">&times;</button>
       </div>
       <div class="photo-actions">
         ${photo.beautifiedFileUrl ? `<a class="text-button" href="${escapeHtml(photo.fileUrl)}" target="_blank" rel="noreferrer">原图</a><a class="text-button" href="${escapeHtml(photo.beautifiedFileUrl)}" target="_blank" rel="noreferrer">封面图</a>` : ""}
@@ -2964,6 +3028,10 @@ document.addEventListener("paste", (event) => {
 });
 
 document.querySelector("#quickGenerateButton").addEventListener("click", () => navigate("generator"));
+logoutButton.addEventListener("click", async () => {
+  await fetch("/api/logout", { method: "POST" }).catch(() => {});
+  location.href = "/login";
+});
 assetUploadInput?.addEventListener("change", handleAssetUpload);
 backupImportInput?.addEventListener("change", handleBackupImportFile);
 generationModeButton?.addEventListener("click", () => {
@@ -2979,3 +3047,4 @@ modalBackdrop.addEventListener("click", (event) => {
 });
 
 render();
+initRemoteState();
