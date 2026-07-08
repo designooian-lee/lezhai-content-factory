@@ -6,5 +6,6 @@
 node_modules/
 *.log
 uploads/
+backups/
 chrome-profile*/
 qa-chrome-profile/

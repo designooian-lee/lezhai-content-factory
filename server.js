@@ -7,6 +7,10 @@ const root = __dirname;
 const isProduction = process.env.NODE_ENV === "production";
 const port = Number(process.env.PORT || 4326);
 const host = process.env.HOST || "127.0.0.1";
+const modelRequestTimeoutMs = Number(process.env.MODEL_REQUEST_TIMEOUT_MS || 120000);
+const requestTimeoutMs = Number(process.env.HTTP_REQUEST_TIMEOUT_MS || 180000);
+const headersTimeoutMs = Number(process.env.HTTP_HEADERS_TIMEOUT_MS || 65000);
+const keepAliveTimeoutMs = Number(process.env.HTTP_KEEP_ALIVE_TIMEOUT_MS || 5000);
 const uploadDir = path.join(root, "uploads");
 const caseUploadDir = path.join(uploadDir, "cases");
 const localEnvPath = path.join(root, ".env.local");
@@ -24,7 +28,8 @@ const publicOrigins = new Set(
     .filter(Boolean)
     .map((origin) => origin.replace(/\/+$/, ""))
 );
-const localTestLoginEnabled = process.env.ENABLE_LOCAL_TEST_LOGIN === "true" && publicOrigins.has(`http://127.0.0.1:${port}`);
+const localTestOrigin = String(process.env.PUBLIC_ORIGIN || "").replace(/\/+$/, "");
+const localTestLoginEnabled = process.env.ENABLE_LOCAL_TEST_LOGIN === "true" && /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(localTestOrigin);
 let pgPool = null;
 let redisClient = null;
 const memorySessions = new Map();
@@ -69,13 +74,29 @@ const systemPrompt = `你是乐宅.Life的新媒体内容策划助手。
 5. 输出必须是严格 JSON，不要 Markdown，不要代码块。`;
 
 const server = http.createServer(async (req, res) => {
+  const startedAt = Date.now();
+  let requestUrl;
+  res.on("finish", () => {
+    logInfo("request", {
+      method: req.method,
+      path: requestUrl?.pathname || req.url,
+      status: res.statusCode,
+      durationMs: Date.now() - startedAt,
+    });
+  });
   try {
-    const requestUrl = new URL(req.url, `http://${req.headers.host || `127.0.0.1:${port}`}`);
+    requestUrl = new URL(req.url, `http://${req.headers.host || `127.0.0.1:${port}`}`);
     if (!isSafeLocalRequest(req)) {
       sendJson(res, 403, {
         error: "FORBIDDEN_ORIGIN",
         message: "请求来源不允许",
       });
+      return;
+    }
+
+    if (req.method === "GET" && req.url === "/api/health") {
+      const health = await getHealthStatus();
+      sendJson(res, health.ok ? 200 : 503, health);
       return;
     }
 
@@ -252,6 +273,14 @@ const server = http.createServer(async (req, res) => {
 
     serveStatic(req, res);
   } catch (error) {
+    logError("request_error", {
+      method: req.method,
+      path: requestUrl?.pathname || req.url,
+      status: error.statusCode || 500,
+      code: error.code || "MODEL_PROXY_ERROR",
+      message: error.message,
+      stack: error.stack,
+    });
     sendJson(res, error.statusCode || 500, {
       error: error.code || "MODEL_PROXY_ERROR",
       message: error.message || "模型代理调用失败",
@@ -259,16 +288,51 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+server.requestTimeout = requestTimeoutMs;
+server.headersTimeout = headersTimeoutMs;
+server.keepAliveTimeout = keepAliveTimeoutMs;
+
 initProductionServices()
   .then(() => {
     server.listen(port, host, () => {
-      console.log(`Lezhai content factory running at http://${host}:${port}/`);
+      logInfo("server_started", { host, port });
     });
   })
   .catch((error) => {
-    console.error(error);
+    logError("startup_failed", { message: error.message, stack: error.stack });
     process.exit(1);
   });
+
+process.on("uncaughtException", (error) => {
+  logError("uncaught_exception", { message: error.message, stack: error.stack });
+  shutdown(1);
+});
+
+process.on("unhandledRejection", (reason) => {
+  const error = reason instanceof Error ? reason : new Error(String(reason));
+  logError("unhandled_rejection", { message: error.message, stack: error.stack });
+  shutdown(1);
+});
+
+process.on("SIGTERM", () => shutdown(0));
+process.on("SIGINT", () => shutdown(0));
+
+let shuttingDown = false;
+async function shutdown(exitCode) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  logInfo("shutdown_started", { exitCode });
+  try {
+    await new Promise((resolve) => server.close(resolve));
+    if (pgPool) await pgPool.end();
+    if (redisClient) await redisClient.quit();
+  } catch (error) {
+    logError("shutdown_error", { message: error.message, stack: error.stack });
+    exitCode = exitCode || 1;
+  } finally {
+    process.exit(exitCode);
+  }
+}
 
 function loadEnv(filePath) {
   if (!fs.existsSync(filePath)) return;
@@ -314,6 +378,81 @@ function getApiKey(settings = {}) {
   const apiKey = process.env[secretEnv];
   if (!apiKey) throw new Error(`缺少 ${secretEnv}，请在模型设置中填写 API Key`);
   return { apiKey, secretEnv };
+}
+
+async function getHealthStatus() {
+  const checks = {
+    app: "ok",
+    db: pgPool ? "ok" : "disabled",
+    redis: redisClient ? "ok" : "disabled",
+  };
+  try {
+    if (pgPool) await pgPool.query("select 1");
+  } catch (error) {
+    checks.db = "error";
+    logWarn("health_db_error", { message: error.message });
+  }
+  try {
+    if (redisClient) await redisClient.ping();
+  } catch (error) {
+    checks.redis = "error";
+    logWarn("health_redis_error", { message: error.message });
+  }
+  return {
+    ok: checks.app === "ok" && checks.db !== "error" && checks.redis !== "error",
+    service: "lezhai-content-factory",
+    time: new Date().toISOString(),
+    checks,
+  };
+}
+
+async function fetchWithTimeout(url, options = {}, timeoutMs = modelRequestTimeoutMs) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } catch (error) {
+    if (error.name === "AbortError") {
+      const timeoutError = new Error(`Upstream request timed out after ${timeoutMs}ms`);
+      timeoutError.statusCode = 504;
+      timeoutError.code = "UPSTREAM_TIMEOUT";
+      throw timeoutError;
+    }
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function logInfo(event, fields = {}) {
+  writeLog("info", event, fields);
+}
+
+function logWarn(event, fields = {}) {
+  writeLog("warn", event, fields);
+}
+
+function logError(event, fields = {}) {
+  writeLog("error", event, fields);
+}
+
+function writeLog(level, event, fields = {}) {
+  const entry = {
+    time: new Date().toISOString(),
+    level,
+    event,
+    ...redactLogFields(fields),
+  };
+  const line = JSON.stringify(entry);
+  if (level === "error") console.error(line);
+  else console.log(line);
+}
+
+function redactLogFields(value) {
+  if (typeof value === "string") return safeErrorText(value);
+  if (Array.isArray(value)) return value.map(redactLogFields);
+  if (!value || typeof value !== "object") return value;
+  return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, redactLogFields(item)]));
 }
 
 async function initProductionServices() {
@@ -719,7 +858,7 @@ async function generateWithBigModel(payload) {
   const temperature = Number(settings.temperature || 0.7);
   const maxTokens = Number(settings.maxTokens || 4096);
 
-  const response = await fetch(url, {
+  const response = await fetchWithTimeout(url, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -775,7 +914,7 @@ async function analyzeImageWithBigModel(payload) {
   const url = `${baseUrl}${endpoint.startsWith("/") ? endpoint : `/${endpoint}`}`;
   const model = String(settings.imageModel || "").trim() || "glm-5v-turbo";
 
-  const response = await fetch(url, {
+  const response = await fetchWithTimeout(url, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -1130,7 +1269,7 @@ function decodeImageBase64(value) {
 }
 
 async function fetchImageBuffer(url) {
-  const response = await fetch(url);
+  const response = await fetchWithTimeout(url);
   if (!response.ok) throw new Error(`美化图下载失败：${response.status}`);
   const mimeType = response.headers.get("content-type") || "image/jpeg";
   if (!mimeType.startsWith("image/")) throw new Error("图片编辑 API 返回的 URL 不是图片");
@@ -1166,7 +1305,7 @@ async function callVisionModel(settings, content, maxTokens = 2400) {
   const baseUrl = cleanBaseUrl(settings.baseUrl || "https://open.bigmodel.cn/api/paas/v4");
   const endpoint = settings.endpoint || "/chat/completions";
   const url = `${baseUrl}${endpoint.startsWith("/") ? endpoint : `/${endpoint}`}`;
-  const response = await fetch(url, {
+  const response = await fetchWithTimeout(url, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -1200,7 +1339,7 @@ async function callTextModel(settings, prompt, maxTokens = 1800) {
   const baseUrl = cleanBaseUrl(String(settings.baseUrl || "").trim() || "https://open.bigmodel.cn/api/paas/v4");
   const endpoint = String(settings.endpoint || "").trim() || "/chat/completions";
   const url = `${baseUrl}${endpoint.startsWith("/") ? endpoint : `/${endpoint}`}`;
-  const response = await fetch(url, {
+  const response = await fetchWithTimeout(url, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -1514,7 +1653,7 @@ async function recognizePublishLink(payload) {
   const baseUrl = cleanBaseUrl(settings.baseUrl || "https://open.bigmodel.cn/api/paas/v4");
   const endpoint = settings.endpoint || "/chat/completions";
   const requestUrl = `${baseUrl}${endpoint.startsWith("/") ? endpoint : `/${endpoint}`}`;
-  const response = await fetch(requestUrl, {
+  const response = await fetchWithTimeout(requestUrl, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -1545,7 +1684,7 @@ async function recognizePublishLink(payload) {
 
 async function fetchPublicLinkMeta(url) {
   try {
-    const response = await fetch(url, {
+    const response = await fetchWithTimeout(url, {
       headers: {
         "User-Agent": "Mozilla/5.0 LezhaiContentFactory/1.0",
         Accept: "text/html,application/xhtml+xml",
