@@ -1,144 +1,123 @@
-# Ubuntu + Docker + 1Panel Deployment
+# Production Deployment
 
-This project is deployed as Docker Compose services for the app, PostgreSQL, Redis, and backups. 1Panel should manage Nginx and HTTPS.
-
-## 1. Prepare Server
-
-Install Docker Engine and the Docker Compose plugin on Ubuntu. Docker Desktop is for local machines, not the server runtime.
-
-Clone or upload this project to a server directory, for example:
+This project runs on the VPS with Docker Compose under:
 
 ```sh
-/opt/lezhai-content-factory
+/opt/apps/ai-factory
 ```
 
-## 2. Configure Environment
-
-Create the production env file:
-
-```sh
-cp .env.production.example .env.production
-```
-
-Generate an admin password hash:
-
-```sh
-npm run hash-password -- "your-strong-password"
-```
-
-Set these values in `.env.production`:
+Public entrypoint:
 
 ```text
-PUBLIC_ORIGIN=https://your-domain.com
-POSTGRES_PASSWORD=your-db-password
-DATABASE_URL=postgres://lezhai:your-db-password@postgres:5432/lezhai_content_factory
+https://ai.lezhai.life
+```
+
+## Services
+
+Compose starts four services:
+
+- `app`: Node.js app, bound to `127.0.0.1:4326`
+- `postgres`: private PostgreSQL database
+- `redis`: private session store
+- `backup`: daily database and uploads backup job
+
+Runtime data is stored under:
+
+```text
+/opt/apps/ai-factory/data
+/opt/apps/ai-factory/backups
+```
+
+## Environment
+
+Production secrets live only on the server:
+
+```sh
+/opt/apps/ai-factory/.env.production
+```
+
+Do not commit this file. PBKDF2 password hashes in Compose env files must escape `$` as `$$`.
+
+Required values:
+
+```text
+PUBLIC_ORIGIN=https://ai.lezhai.life
+DATABASE_URL=postgres://lezhai:<password>@postgres:5432/lezhai_content_factory
+REDIS_URL=redis://redis:6379
 ADMIN_USERNAME=admin
-ADMIN_PASSWORD_HASH=pbkdf2$...
-BIGMODEL_API_KEY=...
+ADMIN_PASSWORD_HASH=pbkdf2$$...
 ```
 
-Keep `.env.production` only on the server. Do not commit it.
+## Nginx / OpenResty
 
-## 3. Start Services
+1Panel OpenResty proxies:
+
+```text
+ai.lezhai.life -> http://127.0.0.1:4326
+```
+
+Config file:
 
 ```sh
-docker compose --env-file .env.production up -d --build
+/opt/1panel/www/conf.d/ai.lezhai.life.conf
 ```
 
-Check status:
+The site uses the existing Cloudflare Origin wildcard certificate for `*.lezhai.life`.
+
+## Commands
+
+Start or update:
+
+```sh
+cd /opt/apps/ai-factory
+docker compose --env-file .env.production up -d
+```
+
+View status:
 
 ```sh
 docker compose --env-file .env.production ps
 docker compose --env-file .env.production logs -f app
 ```
 
-The app listens on `127.0.0.1:4326` by default. 1Panel Nginx should proxy to that local port.
+Health check:
 
-## 4. Configure 1Panel Nginx
+```sh
+curl -fsS http://127.0.0.1:4326/api/health
+curl -fsS https://ai.lezhai.life/api/health
+```
 
-In 1Panel, create a website for your domain, enable HTTPS there, then use `nginx.conf` as the reverse proxy reference.
+Manual image update:
 
-Important values:
+```sh
+cd /opt/apps/ai-factory
+docker compose --env-file .env.production pull app
+docker compose --env-file .env.production up -d
+```
+
+Rollback:
+
+```sh
+cd /opt/apps/ai-factory
+# Edit APP_IMAGE in .env.production to a previous GHCR SHA tag.
+docker compose --env-file .env.production up -d app
+```
+
+## GitHub Actions
+
+The deploy workflow builds and pushes:
 
 ```text
-proxy_pass http://127.0.0.1:4326;
-client_max_body_size 24m;
-proxy_read_timeout 180s;
+ghcr.io/designooian-lee/lezhai-content-factory:latest
+ghcr.io/designooian-lee/lezhai-content-factory:<commit-sha>
 ```
 
-After Nginx is configured, visit:
+Required repository secrets:
 
 ```text
-https://your-domain.com/api/health
-```
-
-It should return a JSON health response.
-
-## 5. Logs
-
-The app writes structured JSON logs to container stdout/stderr. Compose keeps logs with rotation:
-
-```text
-LOG_MAX_SIZE=10m
-LOG_MAX_FILE=5
-```
-
-View logs:
-
-```sh
-docker compose --env-file .env.production logs -f app
-docker compose --env-file .env.production logs -f backup
-```
-
-1Panel can also view the same container logs.
-
-## 6. Backups
-
-The `backup` service runs continuously and creates:
-
-```text
-backups/postgres-YYYYMMDDTHHMMSSZ.sql.gz
-backups/uploads-YYYYMMDDTHHMMSSZ.tar.gz
-```
-
-Defaults:
-
-```text
-BACKUP_INTERVAL_SECONDS=86400
-BACKUP_RETENTION_DAYS=14
-```
-
-Run an immediate one-off database backup:
-
-```sh
-docker compose --env-file .env.production exec postgres sh -c 'pg_dump "$DATABASE_URL" | gzip > /tmp/postgres-manual.sql.gz'
-docker cp "$(docker compose --env-file .env.production ps -q postgres)":/tmp/postgres-manual.sql.gz ./backups/
-```
-
-Restore database:
-
-```sh
-gunzip -c backups/postgres-YYYYMMDDTHHMMSSZ.sql.gz | docker compose --env-file .env.production exec -T postgres psql "$DATABASE_URL"
-```
-
-Restore uploads:
-
-```sh
-docker run --rm -v lezhai-content-factory_uploads:/restore -v "$PWD/backups:/backups" alpine sh -c 'cd /restore && tar -xzf /backups/uploads-YYYYMMDDTHHMMSSZ.tar.gz --strip-components=1'
-```
-
-Adjust the volume name if your Compose project name is different.
-
-## 7. Upgrade
-
-```sh
-git pull
-docker compose --env-file .env.production up -d --build
-docker compose --env-file .env.production ps
-```
-
-If the app becomes unhealthy, inspect:
-
-```sh
-docker compose --env-file .env.production logs --tail=200 app
+SSH_HOST=128.241.231.62
+SSH_USER=deploy
+SSH_KEY=<private deploy key>
+DEPLOY_PATH=/opt/apps/ai-factory
+GHCR_TOKEN=<token readable by docker login on the server>
 ```

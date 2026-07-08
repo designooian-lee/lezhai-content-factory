@@ -5,11 +5,13 @@ WORKDIR /app
 ENV NODE_ENV=production
 
 COPY package*.json ./
-RUN npm ci --omit=dev
+RUN npm ci --omit=dev && npm cache clean --force
 
-COPY . .
+COPY --chown=node:node . .
 
-RUN mkdir -p uploads
+RUN mkdir -p uploads && chown -R node:node /app/uploads
+
+USER node
 
 EXPOSE 4326
 
