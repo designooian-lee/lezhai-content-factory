@@ -660,7 +660,7 @@ function refreshCaseStatus(item) {
   } else if (!item.photoAnalysis || item.photoAnalysisStatus !== "已分析") {
     item.photoAnalysisStatus = /^(分析中|分析失败|正在|已跳过)/.test(item.photoAnalysisStatus || "") ? item.photoAnalysisStatus : "未分析";
     item.computedStatus = "待分析";
-  } else if ((item.photoAnalysis.missingInfo || []).length || JSON.stringify(item.photoAnalysis).includes("需打码")) {
+  } else if (JSON.stringify(item.photoAnalysis).includes("需打码")) {
     item.computedStatus = "需补充";
   } else if ((state.drafts || []).some((draft) => draft.source === item.code)) {
     item.computedStatus = "已生成";
@@ -1114,18 +1114,13 @@ function isCasePhotoAnalyzing(item) {
 function renderCasePhotoAnalysis(row) {
   const analysis = row.photoAnalysis;
   if (!analysis) return "";
-  const order = Array.isArray(analysis.recommendedOrder) ? analysis.recommendedOrder.join(" → ") : "";
   return `
     <div class="analysis-box nested">
       <h3>整套图片分析</h3>
       <p><strong>现场判断：</strong>${escapeHtml(analysis.siteSummary || "需人工确认")}</p>
-      ${order ? `<p><strong>推荐顺序：</strong>${escapeHtml(order)}</p>` : ""}
-      ${objectBlock("图片角色", analysis.photoPriorityLabels)}
       ${listBlock("整套亮点", analysis.setHighlights)}
       ${listBlock("案例特色", analysis.setFeatures)}
-      ${listBlock("内容证据", analysis.contentEvidence || analysis.contentAngles)}
       ${listBlock("选题角度", analysis.contentAngles)}
-      ${listBlock("需补充/确认", analysis.missingInfo)}
       ${objectBlock("封面建议", analysis.coverSuggestions)}
       ${objectBlock("封面方案", analysis.coverPlan)}
       ${analysis.beautyPlan?.summary ? `<p><strong>基础美化：</strong>${escapeHtml(analysis.beautyPlan.summary)}</p>` : ""}
@@ -2190,6 +2185,7 @@ async function handleCasePhotoUpload(files, caseId) {
     toast("一个案例最多保留 9 张实拍，请先删除多余图片");
     return;
   }
+  const previousPhotoAnalysisStatus = item.photoAnalysisStatus;
   const formData = new FormData();
   try {
     item.photoAnalysisStatus = "正在压缩";
@@ -2221,6 +2217,10 @@ async function handleCasePhotoUpload(files, caseId) {
     navigate("cases");
     toast(`已上传 ${result.files.length} 张图片到 ${item.code}`);
   } catch (error) {
+    item.photoAnalysisStatus = previousPhotoAnalysisStatus;
+    refreshCaseStatus(item);
+    saveState();
+    render();
     toast(`上传失败：${error.message}`);
   } finally {
     uploadMode = null;
@@ -2253,11 +2253,12 @@ async function deleteCasePhoto(caseId, photoId) {
   if (!confirm(`删除这张图片？${photo.beautifiedFileUrl ? " 已合成的封面图也会一起删除。" : ""}`)) return;
   const filenames = [photo.filename, filenameFromCaseFileUrl(photo.beautifiedFileUrl)].filter(Boolean);
   try {
-    await fetch("/api/delete-case-photo", {
+    const response = await fetch("/api/delete-case-photo", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ caseId: item.id, filenames }),
     });
+    if (!response.ok) throw new Error("图片文件删除失败");
   } catch {
     toast("图片文件删除失败，将先移除页面记录");
   }
@@ -2727,14 +2728,16 @@ async function deleteRecord(key, id) {
   if (!confirm(message)) return;
   if (key === "cases" && row.photoSet?.length) {
     try {
-      await fetch(`/api/case-photos/${encodeURIComponent(row.id)}`, { method: "DELETE" });
+      const response = await fetch(`/api/case-photos/${encodeURIComponent(row.id)}`, { method: "DELETE" });
+      if (!response.ok) throw new Error("案例图片删除失败");
     } catch {
       toast("案例记录已删除，本地图片删除失败，请稍后清理");
     }
   }
   if (key === "assets" && row.filename) {
     try {
-      await fetch(`/api/uploads/${encodeURIComponent(row.filename)}`, { method: "DELETE" });
+      const response = await fetch(`/api/uploads/${encodeURIComponent(row.filename)}`, { method: "DELETE" });
+      if (!response.ok) throw new Error("素材文件删除失败");
     } catch {
       toast("素材记录已删除，本地文件删除失败，请稍后清理");
     }
@@ -2894,7 +2897,8 @@ async function clearDemoData() {
   const tokenUsage = normalizeTokenUsage(state.tokenUsage);
   const generationMode = state.generationMode;
   try {
-    await fetch("/api/clear-demo-data", { method: "POST" });
+    const response = await fetch("/api/clear-demo-data", { method: "POST" });
+    if (!response.ok) throw new Error("上传文件清理失败");
   } catch {
     toast("上传文件清理失败，但会继续清空本地演示数据");
   }
