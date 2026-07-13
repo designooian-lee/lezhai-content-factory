@@ -1379,7 +1379,6 @@ function buildSingleCasePhotoPrompt(photo, caseInfo) {
       usage: "封面图/整体图/细节图/判断图/过程图/结尾图",
       publishRisk: "可公开/需打码/内部使用",
       privacyMasking: ["门牌/人物/车牌/小区名/客户信息等需打码位置"],
-      evidence: ["照片里可见、可用于内容的真实证据"],
       beautyInstructions: ["封面叠加建议：可加的短标题/标签/标注点/主体框选，不改变原图"],
       doNotAlter: ["不能改变的门窗颜色、玻璃质感、缝隙、五金、轨道、收口等"],
     },
@@ -1387,7 +1386,6 @@ function buildSingleCasePhotoPrompt(photo, caseInfo) {
       "只描述照片可见内容，不编造价格、工期、配置和现场事实",
       "所有数组最多3项，每项尽量12字以内，避免长句",
       "只输出一个完整 JSON 对象，不要 Markdown，不要解释文字",
-      "不确定的信息写入 evidence 或 privacyMasking 时注明需人工确认",
       "封面建议按小红书真实案例风格：第一眼看懂、标题短、标签明确、主体突出、可收藏",
       "只建议叠加文字、标签、箭头、框线和半透明底条，不建议调色、重绘、换背景或加不存在的装饰",
     ],
@@ -1403,7 +1401,6 @@ function parseSingleCasePhotoAnalysis(content, photo) {
     usage: parsed.usage || "待判断",
     publishRisk: parsed.publishRisk || "需人工确认",
     privacyMasking: asArray(parsed.privacyMasking),
-    evidence: asArray(parsed.evidence),
     beautyInstructions: asArray(parsed.beautyInstructions),
     doNotAlter: asArray(parsed.doNotAlter),
   };
@@ -1423,19 +1420,15 @@ function buildCasePhotoSummaryPrompt(caseInfo, photoFindings, photos) {
       usage: item.usage,
       publishRisk: item.publishRisk,
       privacyMasking: asArray(item.privacyMasking),
-      evidence: asArray(item.evidence),
       beautyInstructions: asArray(item.beautyInstructions),
       doNotAlter: asArray(item.doNotAlter),
     })),
     output_schema: {
       siteSummary: "工地整体判断",
       recommendedOrder: ["图片ID按主图、第二重要、整体、细节、过程/判断、结尾顺序排列"],
-      photoPriorityLabels: { "图片ID": "主图/第二重要/整体/细节/过程/判断/结尾" },
       setHighlights: ["整套图最值得表达的亮点"],
       setFeatures: ["这个案例可见的现场特色"],
-      contentEvidence: ["可用于内容生成的真实证据点"],
       contentAngles: ["可生成的选题角度"],
-      missingInfo: ["需人工补充或确认的信息"],
       beautyPlan: {
         summary: "整套图片封面叠加原则",
         photoInstructions: [{ photoId: "图片ID", instruction: "文字/标签/标注/框选建议", doNotAlter: ["不能改变的真实交付细节"] }],
@@ -1455,7 +1448,6 @@ function buildCasePhotoSummaryPrompt(caseInfo, photoFindings, photos) {
     },
     rules: [
       "只能基于逐图分析里的可见证据汇总，不新增现场事实",
-      "隐私、缺图、不确定配置都放入 missingInfo",
       "推荐顺序必须先主图，再第二重要，再整体图，再细节图，再过程/判断图，最后结尾图",
       "封面叠加建议必须符合小红书真实案例风格：第一眼看懂、标题短、标签明确、主体突出、可收藏",
       "封面叠加必须保留门窗颜色、玻璃质感、缝隙、五金、轨道、收口等真实交付细节，不能重绘或假豪宅化",
@@ -1470,14 +1462,12 @@ function buildCasePhotoAnalysisPrompt(payload) {
     photos: (payload.photos || []).map((photo) => ({ id: photo.id, originalName: photo.originalName, filename: photo.filename })),
     output_schema: {
       siteSummary: "工地整体判断",
-      photoFindings: [{ photoId: "图片ID", usage: "封面/整体图/细节图/判断图/过程图/结尾图", publishRisk: "可公开/需打码/内部使用", privacyMasking: ["需打码位置"], evidence: ["可用于内容的真实证据"] }],
+      photoFindings: [{ photoId: "图片ID", usage: "封面/整体图/细节图/判断图/过程图/结尾图", publishRisk: "可公开/需打码/内部使用", privacyMasking: ["需打码位置"] }],
       recommendedOrder: ["图片ID按发布顺序排列"],
       contentAngles: ["可生成的选题角度"],
-      missingInfo: ["需人工补充或确认的信息"],
       coverSuggestions: { xiaohongshu: ["标题1", "标题2"], douyin: ["标题1", "标题2"], channels: ["标题1", "标题2"], wechatArticle: ["标题1", "标题2"] },
     },
     rules: [
-      "不确定现场事实必须放入 missingInfo",
       "必须识别门牌、人物、车牌、小区、客户隐私等风险",
       "只描述照片可见证据，不编造价格、工期、配置",
     ],
@@ -1486,31 +1476,21 @@ function buildCasePhotoAnalysisPrompt(payload) {
 
 function parseCasePhotoAnalysis(content, photos, photoFindings = []) {
   const parsed = parseModelJson(content, "图片组汇总");
-  const findings = mergePhotoPriority(Array.isArray(parsed.photoFindings) && parsed.photoFindings.length ? parsed.photoFindings : photoFindings, parsed.photoPriorityLabels);
+  const findings = Array.isArray(parsed.photoFindings) && parsed.photoFindings.length ? parsed.photoFindings : photoFindings;
   const recommendedOrder = normalizeRecommendedOrder(parsed.recommendedOrder, findings, photos);
   return {
     siteSummary: parsed.siteSummary || "需人工确认现场信息",
     photoFindings: findings,
     recommendedOrder,
-    photoPriorityLabels: parsed.photoPriorityLabels || {},
     setHighlights: asArray(parsed.setHighlights),
     setFeatures: asArray(parsed.setFeatures),
-    contentEvidence: asArray(parsed.contentEvidence),
     contentAngles: asArray(parsed.contentAngles),
-    missingInfo: asArray(parsed.missingInfo),
     beautyPlan: parsed.beautyPlan || null,
     coverPlan: parsed.coverPlan || {},
     coverSuggestions: parsed.coverSuggestions || {},
     photoCount: photos.length,
     analyzedAt: new Date().toISOString(),
   };
-}
-
-function mergePhotoPriority(findings, labels = {}) {
-  return (findings || []).map((item) => ({
-    ...item,
-    priorityLabel: item.priorityLabel || labels[item.photoId] || labels[item.filename] || "",
-  }));
 }
 
 function normalizeRecommendedOrder(order, findings, photos) {
